@@ -1,73 +1,60 @@
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 import spacy
 import re
+import json
+from datetime import datetime
+from pathlib import Path
 
-# ── App setup ──────────────────────────────────────────────────────────────────
-app = FastAPI(title="Rental Agreement NER API", version="1.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# ── Local storage folder ───────────────────────────────────────────────────────
+RESULTS_DIR = Path("ner_results")
+RESULTS_DIR.mkdir(exist_ok=True)
 
 # ── Load spaCy model ───────────────────────────────────────────────────────────
-# Run: python -m spacy download en_core_web_lg
 try:
     nlp = spacy.load("en_core_web_lg")
 except OSError:
-    # Fallback to smaller model
     nlp = spacy.load("en_core_web_sm")
 
-# ── Entity type mapping: spaCy label → our custom label ───────────────────────
+# ── Entity type mapping ────────────────────────────────────────────────────────
 LABEL_MAP = {
     "PERSON":   "PERSON",
     "ORG":      "ORG",
-    "GPE":      "LOCATION",   # Geo-political entity (cities, states, countries)
-    "LOC":      "LOCATION",   # Non-GPE locations
-    "FAC":      "LOCATION",   # Facilities (buildings, addresses)
+    "GPE":      "LOCATION",
+    "LOC":      "LOCATION",
+    "FAC":      "LOCATION",
     "DATE":     "DATE",
     "TIME":     "DURATION",
     "MONEY":    "MONEY",
-    "CARDINAL": None,          # Skip plain numbers
+    "CARDINAL": None,
     "PERCENT":  "MONEY",
     "QUANTITY": "DURATION",
     "LAW":      "CLAUSE",
 }
 
-# ── Rental-specific rule-based patterns ───────────────────────────────────────
-# These catch domain-specific terms spaCy might miss
+# ── Rental-specific regex patterns ────────────────────────────────────────────
 CLAUSE_PATTERNS = [
     r"\b(security deposit|late fee|grace period|termination clause|notice period|"
     r"early termination|renewal clause|rent escalation|subletting|subleasing|"
     r"maintenance clause|liability clause|pet deposit|utility clause)\b",
 ]
-
 PROPERTY_PATTERNS = [
     r"\b(apartment|flat|studio|unit|suite|penthouse|townhouse|villa|bungalow|"
     r"duplex|premises|property|residence|dwelling)\b",
     r"\b(apt\.?|unit\s?#?\d+[a-zA-Z]?)\b",
 ]
-
 DURATION_PATTERNS = [
     r"\b(\d+)\s*(day|days|week|weeks|month|months|year|years)\b",
     r"\b(one|two|three|six|twelve|twenty-four)\s*(month|months|year|years)\b",
 ]
 
-def get_context(text: str, start: int, end: int, window: int = 40) -> str:
-    """Extract surrounding context for an entity."""
+# ── Helper functions ───────────────────────────────────────────────────────────
+def get_context(text, start, end, window=40):
     ctx_start = max(0, start - window)
     ctx_end   = min(len(text), end + window)
-    snippet   = text[ctx_start:ctx_end].replace("\n", " ").strip()
-    return snippet
+    return text[ctx_start:ctx_end].replace("\n", " ").strip()
 
-def extract_rule_based(text: str, pattern_list: list, entity_type: str) -> list:
-    """Apply regex patterns and return matched entities."""
+def extract_rule_based(text, patterns, entity_type):
     results = []
-    for pattern in pattern_list:
+    for pattern in patterns:
         for m in re.finditer(pattern, text, re.IGNORECASE):
             results.append({
                 "text":    m.group(),
@@ -79,64 +66,20 @@ def extract_rule_based(text: str, pattern_list: list, entity_type: str) -> list:
             })
     return results
 
-def deduplicate(entities: list) -> list:
-    """Remove overlapping entities, keeping the longest match."""
+def deduplicate(entities):
     entities = sorted(entities, key=lambda e: (e["start"], -(e["end"] - e["start"])))
-    result = []
-    last_end = -1
+    result, last_end = [], -1
     for ent in entities:
         if ent["start"] >= last_end:
             result.append(ent)
             last_end = ent["end"]
     return result
 
-def build_highlighted(text: str, entities: list) -> str:
-    """Wrap entity spans with <ENTITY> tags in the original text."""
-    sorted_ents = sorted(entities, key=lambda e: e["start"])
-    result = []
-    cursor = 0
-    for ent in sorted_ents:
-        if ent["start"] < cursor:
-            continue
-        result.append(text[cursor:ent["start"]])
-        result.append(f'<ENTITY type="{ent["type"]}" text="{ent["text"]}">')
-        result.append(text[ent["start"]:ent["end"]])
-        result.append("</ENTITY>")
-        cursor = ent["end"]
-    result.append(text[cursor:])
-    return "".join(result)
-
-
-# ── Request / Response models ──────────────────────────────────────────────────
-class NERRequest(BaseModel):
-    text: str
-
-class Entity(BaseModel):
-    text:    str
-    type:    str
-    start:   int
-    end:     int
-    context: str
-    source:  str   # "spacy" or "rule"
-
-class NERResponse(BaseModel):
-    entities:    list[Entity]
-    highlighted: str
-    total:       int
-
-
-# ── Main endpoint ──────────────────────────────────────────────────────────────
-@app.post("/ner", response_model=NERResponse)
-def run_ner(req: NERRequest):
-    text = req.text.strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="Text cannot be empty.")
-    if len(text) > 100_000:
-        raise HTTPException(status_code=400, detail="Text too long (max 100,000 chars).")
-
+# ── Main NER function ──────────────────────────────────────────────────────────
+def run_ner(text):
     entities = []
 
-    # 1. spaCy model-based NER
+    # 1. spaCy ML-based NER
     doc = nlp(text)
     for ent in doc.ents:
         mapped = LABEL_MAP.get(ent.label_)
@@ -151,27 +94,67 @@ def run_ner(req: NERRequest):
             "source":  "spacy",
         })
 
-    # 2. Rule-based patterns for rental-specific entities
-    for pattern in CLAUSE_PATTERNS:
-        entities.extend(extract_rule_based(text, [pattern], "CLAUSE"))
-    for pattern in PROPERTY_PATTERNS:
-        entities.extend(extract_rule_based(text, [pattern], "PROPERTY"))
-    for pattern in DURATION_PATTERNS:
-        entities.extend(extract_rule_based(text, [pattern], "DURATION"))
+    # 2. Rule-based patterns
+    entities.extend(extract_rule_based(text, CLAUSE_PATTERNS,   "CLAUSE"))
+    entities.extend(extract_rule_based(text, PROPERTY_PATTERNS, "PROPERTY"))
+    entities.extend(extract_rule_based(text, DURATION_PATTERNS, "DURATION"))
 
     # 3. Deduplicate overlapping spans
     entities = deduplicate(entities)
 
-    # 4. Build highlighted text
-    highlighted = build_highlighted(text, entities)
+    return entities
 
-    return NERResponse(
-        entities=entities,
-        highlighted=highlighted,
-        total=len(entities),
-    )
+# ── Save result to local JSON file ────────────────────────────────────────────
+def save_result(text, entities):
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filepath  = RESULTS_DIR / f"ner_{timestamp}.json"
+    data = {
+        "saved_at": datetime.now().isoformat(),
+        "total":    len(entities),
+        "text":     text,
+        "entities": entities,
+    }
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    return filepath
 
+# ── Print results to terminal ─────────────────────────────────────────────────
+def print_results(entities):
+    print(f"\n{'─'*60}")
+    print(f"  Entities found: {len(entities)}")
+    print(f"{'─'*60}")
+    for e in entities:
+        print(f"  [{e['type']:<10}]  {e['text']:<30}  ({e['source']})")
+    print(f"{'─'*60}\n")
 
-@app.get("/health")
-def health():
-    return {"status": "ok", "model": nlp.meta.get("name", "unknown")}
+# ── Entry point ────────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+
+    # Yahan apna rental agreement text paste karo
+    text = """
+    RESIDENTIAL LEASE AGREEMENT
+
+    This Lease Agreement is made on January 1, 2025, by and between
+    Greenfield Properties LLC ("Landlord"), located at 500 Main Street,
+    Austin, TX 78701, and Sarah Mitchell and John Mitchell ("Tenants").
+
+    PROPERTY: 1234 Elm Street, Apartment 4B, Austin, Texas 78702.
+
+    LEASE TERM: February 1, 2025 to January 31, 2026 — twelve (12) months.
+
+    RENT: Monthly rent is $2,450.00, due on the 1st. Late fee of $75.00
+    applies after a 5-day grace period.
+
+    SECURITY DEPOSIT: $2,450.00 held by Greenfield Properties LLC.
+
+    TERMINATION: 60 days written notice required.
+
+    Signed by: Robert Hayes, Property Manager, Greenfield Properties LLC.
+    """
+
+    print("Running NER...")
+    entities  = run_ner(text)
+    print_results(entities)
+
+    saved_path = save_result(text, entities)
+    print(f"Result saved to: {saved_path}")
